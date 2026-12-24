@@ -1,0 +1,437 @@
+name: Build PT1570-R10-4GE ImmortalWrt + honk-inbound/doona
+
+# 独立 CI 仓库用法：把本目录内容放到一个仓库根目录后手动 Run workflow。
+# target 是 taurus/generic（不是 rtl9617c），profile youhua_pt1570_r10_4ge。
+"on":
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: "rtl9617c-immortalwrt 源码仓库 (owner/repo)"
+        required: true
+        default: "lt8864/rtl9617c-immortalwrt"
+      source_ref:
+        description: "源码分支/tag/SHA"
+        required: true
+        default: "master"
+      honk_repo:
+        description: "honk-inbound 源码仓库 (owner/repo)"
+        required: true
+        default: "6106757-lab/honk-inbound"
+      honk_ref:
+        description: "honk-inbound 分支/tag/SHA"
+        required: true
+        default: "6.6-rc"
+      disable_flow_offload:
+        description: "首次开机关闭 firewall flow_offloading/hw（honk TC 透明代理与 NPU 硬件卸载冲突时必需）"
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-pt1570-r10-honk-inbound-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Shanghai
+  GIT_TERMINAL_PROMPT: "0"
+  CCACHE_DIR: ${{ github.workspace }}/openwrt/.ccache
+  CCACHE_BASEDIR: ${{ github.workspace }}/openwrt
+  # 不要设置 RUSTFLAGS/CARGO_ENCODED_RUSTFLAGS：会覆盖 honk-ebpf 的
+  # .cargo/config.toml，使 eBPF 对象丢 .BTF，aya 拒绝加载。
+  # 不要设置 HONK_VERSION_OVERRIDE（Nokia run #1 教训）。
+
+jobs:
+  build:
+    name: PT1570-R10-4GE (taurus/generic)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - name: Checkout CI assets
+        uses: actions/checkout@v4
+        with:
+          path: ci
+          persist-credentials: false
+
+      - name: Checkout rtl9617c-immortalwrt source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.source_ref }}
+          path: openwrt
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout honk-inbound source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.honk_repo }}
+          ref: ${{ inputs.honk_ref }}
+          path: honk-src
+          fetch-depth: 1
+          persist-credentials: false
+
+      # daeuniverse 包定义固定到已验证可达的 main 提交，避免上游浮动改动。
+      - name: Checkout daeuniverse OpenWrt packages
+        uses: actions/checkout@v4
+        with:
+          repository: daeuniverse/openwrt-packages
+          ref: cfed668a3f8b93eccc833f00c80bc9b5620f6d98
+          path: owrt-packages
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Resolve versions and toolchains from source
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' >> "$GITHUB_ENV"
+          import tomllib, pathlib
+          honk = pathlib.Path("honk-src")
+          version = tomllib.loads((honk/"Cargo.toml").read_text())["workspace"]["package"]["version"]
+          stable = tomllib.loads((honk/"rust-toolchain.toml").read_text())["toolchain"]["channel"]
+          ebpf = tomllib.loads((honk/"crates/honk-ebpf/rust-toolchain.toml").read_text())["toolchain"]["channel"]
+          print(f"HONK_VERSION={version}")
+          print(f"HONK_GIT_TAG=v{version}")
+          print(f"RUST_STABLE={stable}")
+          print(f"RUST_EBPF={ebpf}")
+          print(f"RUSTUP_TOOLCHAIN={stable}")
+          PY
+          {
+            echo "source_sha=$(git -C openwrt rev-parse HEAD)"
+            echo "honk_sha=$(git -C honk-src rev-parse HEAD)"
+            echo "packages_sha=$(git -C owrt-packages rev-parse HEAD)"
+            echo "stable=$(grep -oP '^channel\s*=\s*\"\K[^\"]+' honk-src/rust-toolchain.toml)"
+            echo "ebpf=$(grep -oP '^channel\s*=\s*\"\K[^\"]+' honk-src/crates/honk-ebpf/rust-toolchain.toml)"
+          } >> "$GITHUB_OUTPUT"
+          git -C openwrt log -1 --oneline
+          git -C honk-src log -1 --oneline
+          cat openwrt/feeds.conf.default
+
+      - name: Free disk space
+        shell: bash
+        run: |
+          df -h /
+          sudo rm -rf /swapfile /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/boost /opt/hostedtoolcache /usr/local/share/powershell \
+            /usr/local/share/chromium /opt/microsoft /usr/share/swift || true
+          sudo docker image prune -af || true
+          sudo apt-get clean || true
+          df -h /
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang clang-18 lld-18 llvm-18 cmake cpio curl \
+            device-tree-compiler ecj fastjar file flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man \
+            intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libfuse-dev \
+            libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libclang-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool \
+            libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build \
+            p7zip-full pahole patch pkgconf python3 python3-setuptools \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools \
+            subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd \
+            zlib1g-dev zstd
+          # 上游硬前提：RTL9617C PE 裸机固件按无版本号命令调用 clang/ld.lld，
+          # 必须是 clang-18 系（原 workflow 已验证），做符号链接兜底。
+          for pair in "clang-18:clang" "ld.lld-18:ld.lld" "llvm-objcopy-18:llvm-objcopy"; do
+            src="${pair%%:*}"; dst="${pair##*:}"
+            if command -v "$src" >/dev/null; then
+              sudo ln -sf "$(command -v "$src")" "/usr/local/bin/$dst"
+            fi
+          done
+          clang --version | head -1
+          ld.lld --version | head -1
+          ccache --max-size=5G
+          ccache --set-config=compression=true
+          ccache -z || true
+
+      # honk-inbound 从源码编：Rust stable+aarch64-musl、eBPF nightly、
+      # bpf-linker（pins.env 锁定+SHA256）、doona 由 native-ui 内嵌。
+      - name: Cache OpenWrt downloads (dl)
+        uses: actions/cache/restore@v4
+        with:
+          path: openwrt/dl
+          key: dl-pt1570-${{ inputs.source_ref }}-${{ hashFiles('openwrt/feeds.conf.default', 'owrt-packages/honk/Makefile') }}
+          restore-keys: |
+            dl-pt1570-
+
+      - name: Cache ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: openwrt/.ccache
+          key: ccache-dl-pt1570-${{ github.run_id }}
+          restore-keys: |
+            ccache-dl-pt1570-
+            ccache-pt1570-
+
+      - name: Re-apply ccache limits after restore
+        shell: bash
+        run: |
+          mkdir -p openwrt/.ccache
+          CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache" ccache --max-size=5G
+          CCACHE_DIR="$GITHUB_WORKSPACE/openwrt/.ccache" ccache -s || true
+
+      - name: Cache Cargo registry
+        id: cargo-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ hashFiles('honk-src/Cargo.lock', 'honk-src/crates/honk-ebpf/Cargo.lock') }}
+          restore-keys: |
+            cargo-
+
+      - name: Cache Rust toolchains
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.rustup/toolchains
+          key: rustup-${{ steps.resolve.outputs.stable }}-${{ steps.resolve.outputs.ebpf }}-aarch64-musl
+          restore-keys: |
+            rustup-${{ steps.resolve.outputs.stable }}-
+
+      # 不要缓存 honk cargo target（数 GB，Nokia run #2 磁盘耗尽元凶之一）。
+      - name: Install Rust toolchains and pinned bpf-linker
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_STABLE" --profile minimal \
+            --target aarch64-unknown-linux-musl
+          rustup toolchain install "$RUST_EBPF" --profile minimal \
+            --component rust-src --component llvm-tools
+          rustc --version
+          cargo --version
+          set -a
+          source honk-src/.github/ci/pins.env
+          set +a
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/bpf-linker.tar.zst" \
+            "https://github.com/aya-rs/bpf-linker/releases/download/v${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+          echo "${BPF_LINKER_SHA256}  $RUNNER_TEMP/bpf-linker.tar.zst" | sha256sum -c -
+          mkdir -p "$HOME/.cargo/bin"
+          zstd -dc "$RUNNER_TEMP/bpf-linker.tar.zst" | tar -xf - -C "$HOME/.cargo/bin"
+          "$HOME/.cargo/bin/bpf-linker" --version
+
+      - name: Prepare feeds, inject honk packages, defconfig and assert
+        shell: bash
+        env:
+          OPENWRT_DIR: ${{ github.workspace }}/openwrt
+          HONK_SRC: ${{ github.workspace }}/honk-src
+          PKGS_DIR: ${{ github.workspace }}/owrt-packages
+          CONFIG_SEED: ${{ github.workspace }}/ci/config/pt1570-r10.config
+          OVERLAY_DIR: ${{ github.workspace }}/ci/files
+          META_DIR: ${{ github.workspace }}/artifacts-meta
+          DISABLE_FLOW_OFFLOAD: ${{ inputs.disable_flow_offload }}
+        run: bash ci/scripts/prepare.sh
+
+      - name: Download sources
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          make download -j8
+          find dl -type f -size -1024c -delete
+          make download -j8
+
+      - name: Build host tools and toolchain
+        working-directory: openwrt
+        shell: bash
+        run: make tools/compile toolchain/compile -j"$(nproc)"
+
+      # actions/cache 的 post 保存步在 job 失败时会被跳过，导致 ccache/dl
+      # 每轮都冷启动（toolchain 每轮 1h+）。改 restore/save 分离 + always 保存。
+      - name: Save ccache and dl caches (even on later failure)
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            openwrt/.ccache
+            openwrt/dl
+          key: ccache-dl-pt1570-${{ github.run_id }}
+
+      # target/linux/prepare 不生成 .config，target/linux/configure 不是有效
+      # target（run #3/#4 已验证）。直接编译内核（全量构建本来也要编，不额外
+      # 耗时），编完 .config 必存在，再验证 BPF/BTF。
+      - name: Compile kernel and verify BPF/BTF config (fail fast)
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -C openwrt target/linux/compile -j"$(nproc)"
+          OPENWRT_DIR="$GITHUB_WORKSPACE/openwrt" bash ci/scripts/verify-kernel.sh
+
+      - name: Compile honk package first (fail fast on Rust/eBPF/doona)
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! make package/honk/compile package/luci-app-honk/compile -j"$(nproc)"; then
+            echo "::error::honk compile failed; rerunning single-thread verbose"
+            make package/honk/compile -j1 V=s
+            exit 1
+          fi
+          bin="$(find build_dir -maxdepth 3 -path '*/honk-*/honk-core' -type f | head -n1)"
+          test -n "$bin"
+          file "$bin"
+          readelf -h "$bin" | grep -q 'AArch64'
+          readelf -l "$bin" | grep -q '/lib/ld-musl-'
+          grep -aq 'index.html' "$bin"
+          grep -aq "$HONK_GIT_TAG" "$bin"
+          ls -lh "$bin"
+          df -h /
+
+      - name: Save Cargo registry cache
+        if: success() && steps.cargo-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ hashFiles('honk-src/Cargo.lock', 'honk-src/crates/honk-ebpf/Cargo.lock') }}
+
+      # honk 已编完校验。run #1 教训：删 honk 的 cargo target 会更新
+      # PKG_BUILD_DIR 时间戳，CONFIG_AUTOREBUILD 的 rdep 检查
+      # （include/package.mk: rdep PKG_BUILD_DIR -> .built）判定 honk
+      # 需重编，而此时 ~/.cargo/~/.rustup 已删，world 里重编 honk 直接
+      # env: 'cargo': No such file or directory (Error 127) 失败。
+      # 本 runner 磁盘 145G、honk 编完仍剩 97G，无需激进腾盘：
+      # Rust 工具链与 honk target 全部保留到 Build firmware 之后，
+      # 只删 honk/包定义源码 checkout；再 touch honk .built 兜底，
+      # 确保 autorebuild 不会因任何文件时间戳变化重编 honk。
+      # run #2 教训：绝不能删 openwrt/.git（及 feeds/*/.git）。
+      # base-files 的 VERSION=$(PKG_RELEASE)~$(lastword $(REVISION))，
+      # REVISION 由 scripts/getver.sh 从 git 推导；删 .git 后
+      # REVISION=unknown，apk 拒绝 261224.39577~unknown
+      # （info field 'version' has invalid value），world 在
+      # package/base-files 失败。磁盘剩 97G，.git 必须保留。
+      - name: Free disk before firmware build (keep Rust toolchain and .git)
+        shell: bash
+        run: |
+          df -h /
+          du -sh openwrt/build_dir openwrt/staging_dir openwrt/dl \
+            openwrt/.ccache ~/.cargo ~/.rustup 2>/dev/null || true
+          rm -rf honk-src owrt-packages
+          touch openwrt/build_dir/target-*/honk-*/.built
+          command -v cargo
+          cargo --version
+          test -d openwrt/.git
+          rev="$(cd openwrt && TOPDIR="$PWD" bash scripts/getver.sh)"
+          echo "REVISION=$rev"
+          test -n "$rev"
+          test "$rev" != "unknown"
+          df -h /
+
+      - name: Build firmware
+        timeout-minutes: 180
+        working-directory: openwrt
+        shell: bash
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)"
+          ccache -s || true
+          df -h /
+
+      - name: Save ccache and dl caches after firmware build
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            openwrt/.ccache
+            openwrt/dl
+          key: ccache-dl-pt1570-final-${{ github.run_id }}
+
+      - name: Verify firmware contains honk/doona and collect artifacts
+        shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.resolve.outputs.source_sha }}
+          HONK_SHA: ${{ steps.resolve.outputs.honk_sha }}
+        run: |
+          set -euo pipefail
+          cd openwrt
+          ls -lh bin/targets/taurus/generic/
+          mkdir -p "$GITHUB_WORKSPACE/artifacts-meta"
+          # 单 profile 产物（image/Makefile 推导）：sysupgrade.itb +
+          # recovery.itb（initramfs），manifest 是单个 target 级
+          # *taurus-generic*.manifest，不要假设 per-device manifest。
+          manifest="$(ls bin/targets/taurus/generic/*.manifest | head -n1)"
+          test -n "$manifest"
+          echo "manifest: $manifest"
+          if ! grep -E '^honk - ' "$manifest" || \
+             ! grep -E '^luci-app-honk - ' "$manifest"; then
+            echo "::error::honk/luci-app-honk not in $manifest; full manifest:"
+            cat "$manifest"
+            exit 1
+          fi
+          cp "$manifest" "$GITHUB_WORKSPACE/artifacts-meta/"
+          ls bin/targets/taurus/generic/*-youhua_pt1570_r10_4ge-*sysupgrade.itb >/dev/null
+          ls bin/targets/taurus/generic/*-youhua_pt1570_r10_4ge-*recovery.itb >/dev/null
+          for f in bin/targets/taurus/generic/*-youhua_pt1570_r10_4ge-*; do
+            echo "$f $(stat -c%s "$f") bytes"
+          done
+          cp .config "$GITHUB_WORKSPACE/artifacts-meta/full.config"
+          cp bin/targets/taurus/generic/config.buildinfo \
+             "$GITHUB_WORKSPACE/artifacts-meta/" 2>/dev/null || true
+          (cd bin/targets/taurus/generic && \
+            sha256sum *-youhua_pt1570_r10_4ge-* > "$GITHUB_WORKSPACE/artifacts-meta/SHA256SUMS")
+          {
+            echo "source=${{ inputs.source_repo }}@${{ inputs.source_ref }} $SOURCE_SHA"
+            echo "honk_inbound=${{ inputs.honk_repo }}@${{ inputs.honk_ref }} $HONK_SHA"
+            echo "device=youhua_pt1570_r10_4ge (RTL9617C, taurus/generic); board_name youhua,pt1570-r10-4ge"
+            echo "disable_flow_offload=${{ inputs.disable_flow_offload }}"
+            echo "honk_version=$HONK_VERSION tag=$HONK_GIT_TAG (source build, doona embedded via native-ui)"
+          } > "$GITHUB_WORKSPACE/artifacts-meta/BUILD-INFO.txt"
+          cat "$GITHUB_WORKSPACE/artifacts-meta/BUILD-INFO.txt"
+          cat "$GITHUB_WORKSPACE/artifacts-meta/SHA256SUMS"
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: pt1570-r10-4ge-immortalwrt-honk-inbound-${{ steps.resolve.outputs.source_sha }}
+          path: |
+            openwrt/bin/targets/taurus/generic/*-youhua_pt1570_r10_4ge-*
+            artifacts-meta/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload honk apk (optional, for reinstall)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pt1570-r10-honk-inbound-apk
+          path: |
+            openwrt/bin/packages/**/honk*.apk
+            openwrt/bin/packages/**/luci-app-honk*.apk
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pt1570-r10-honk-inbound-build-logs
+          path: |
+            openwrt/logs/**
+            artifacts-meta/*
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Summary
+        if: success()
+        shell: bash
+        run: |
+          {
+            echo "### PT1570-R10-4GE ImmortalWrt + honk-inbound/doona"
+            echo ""
+            echo "- device: \`youhua_pt1570_r10_4ge\` (RTL9617C, taurus/generic)"
+            echo "- honk-inbound: source build (defaults+ebpf,native-ui), doona embedded; version $HONK_VERSION"
+            echo "- first boot: honk disabled by default; initialize in LuCI Services -> Honk"
+          } >> "$GITHUB_STEP_SUMMARY"
